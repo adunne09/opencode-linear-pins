@@ -19,6 +19,7 @@ import { LinearTodosRpc } from "./rpc.ts"
 
 // Theme error colors can be soft (some are pastel pinks), so overdue pins use a fixed, loud red.
 const URGENT = RGBA.fromHex("#ff3b30")
+const UNREAD_BLUE = RGBA.fromHex("#3b82f6")
 const RETRY_MS = 5_000
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const
 
@@ -217,12 +218,19 @@ function createTodos(ctx: Context) {
       )
     })
 
+  /** Whether the currently open session (or one of its subagents) is linked to `pin`. */
+  const isCurrentSession = (pin: Pin) => {
+    const id = pin.sessionID
+    if (!id) return false
+    const route = ctx.ui.router.current()
+    return route.type === "session" && (route.sessionID === id || ctx.data.session.root(route.sessionID) === id)
+  }
+
   /** Reactive status of a pin's linked OpenCode session, or `undefined` if no session is linked. */
   const sessionState = (pin: Pin): SessionState | undefined => {
     const id = pin.sessionID
     if (!id) return undefined
-    const route = ctx.ui.router.current()
-    const viewing = route.type === "session" && (route.sessionID === id || ctx.data.session.root(route.sessionID) === id)
+    const viewing = isCurrentSession(pin)
     const family = ctx.data.session.family(id)
     const members = family.length ? family : [id]
     const info = ctx.data.session.get(id)
@@ -318,7 +326,7 @@ function createTodos(ctx: Context) {
     clearTimeout(retry)
   }
 
-  return { state, unreachable, today, frame, sessionState, load, refresh, promptKey, promptPin, actions, dispose }
+  return { state, unreachable, today, frame, isCurrentSession, sessionState, load, refresh, promptKey, promptPin, actions, dispose }
 }
 
 type Todos = ReturnType<typeof createTodos>
@@ -420,11 +428,12 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
             {(pin) => {
               const due = () => dueStatus(pin, todos.today())
               const session = () => todos.sessionState(pin)
+              const current = () => !props.wide && todos.isCurrentSession(pin)
               const sessionBadge = () => {
                 switch (session()) {
                   case "working":
                     return (
-                      <span style={{ fg: theme.text.action.primary.base }}>
+                      <span style={{ fg: UNREAD_BLUE }}>
                         <b>{`${SPINNER[todos.frame()]} `}</b>
                       </span>
                     )
@@ -436,7 +445,7 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                     )
                   case "unread":
                     return (
-                      <span style={{ fg: theme.text.action.primary.base }}>
+                      <span style={{ fg: UNREAD_BLUE }}>
                         <b>{"● "}</b>
                       </span>
                     )
@@ -447,7 +456,13 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                       </span>
                     )
                   case "idle":
-                    return <span style={{ fg: theme.text.faint }}>{"◦ "}</span>
+                    return current() ? (
+                      <span style={{ fg: theme.text.action.primary.selected }}>
+                        <b>{"▸ "}</b>
+                      </span>
+                    ) : (
+                      <span style={{ fg: theme.text.faint }}>{"◦ "}</span>
+                    )
                   default:
                     return null
                 }
@@ -466,8 +481,8 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                   case "unread":
                     return (
                       <>
-                        <span style={{ fg: theme.text.action.primary.base }}>
-                          <b>Unread</b>
+                        <span style={{ fg: UNREAD_BLUE }}>
+                          <b>● Unread</b>
                         </span>
                         {" · "}
                       </>
@@ -522,13 +537,19 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
               }
               const detail = () => (
                 <>
+                  <Show when={current()}>
+                    <span style={{ fg: theme.text.action.primary.selected }}>
+                      <b>This session</b>
+                    </span>
+                    {" · "}
+                  </Show>
                   {sessionDetail()}
                   {dueDetail()}
                   {state()}
                 </>
               )
               const id = () => (
-                <span style={{ fg: theme.text.muted }}>
+                <span style={{ fg: current() ? theme.text.action.primary.selected : theme.text.muted }}>
                   <b>{pin.identifier}</b>
                 </span>
               )
@@ -536,7 +557,14 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                 <Show
                   when={props.wide}
                   fallback={
-                    <box marginTop={1} onMouseUp={() => void todos.actions(pin)}>
+                    <box
+                      marginTop={1}
+                      border={current() ? ["left"] : undefined}
+                      borderColor={current() ? theme.text.action.primary.selected : undefined}
+                      paddingLeft={current() ? 1 : 0}
+                      backgroundColor={current() ? theme.background.raised.base : RGBA.fromInts(0, 0, 0, 0)}
+                      onMouseUp={() => void todos.actions(pin)}
+                    >
                       <text fg={theme.text.base}>
                         {sessionBadge()}
                         {id()}
