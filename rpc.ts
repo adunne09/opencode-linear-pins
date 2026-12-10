@@ -9,9 +9,14 @@ export const LinearTodosRpc = Rpc.define({
   methods: {
     /** `{ items: Pin[], configured, problem? }` */
     list: { input: empty, output: loose },
-    /** Looks the issue up in Linear and pins it if it's open. Returns a `PinResult` plus a `message`. */
+    /** Looks the issue up in Linear and pins it if it's open and has a due date (or `dueDate` is supplied). Returns a `PinResult` plus a `message`. */
     pin: {
-      input: { type: "object", properties: { reference: { type: "string" } }, required: ["reference"], additionalProperties: false },
+      input: {
+        type: "object",
+        properties: { reference: { type: "string" }, dueDate: { type: "string" } },
+        required: ["reference"],
+        additionalProperties: false,
+      },
       output: loose,
     },
     unpin: { input: byId, output: loose },

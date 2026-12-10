@@ -3,16 +3,26 @@ import { Plugin } from "@opencode/plugin/tui"
 import type { Context } from "@opencode/plugin/tui/context"
 import { RGBA } from "@opentui/core"
 import { spawn } from "node:child_process"
-import { createSignal, For, Show } from "solid-js"
-import { isStale, stateStyle, type Pin } from "./pins.ts"
+import { createEffect, createSignal, For, Show } from "solid-js"
+import {
+  classifySession,
+  dueStatus,
+  formatDueDate,
+  isOverdue,
+  localDateString,
+  parseDueDateInput,
+  stateStyle,
+  type Pin,
+  type SessionState,
+} from "./pins.ts"
 import { LinearTodosRpc } from "./rpc.ts"
 
 // Theme error colors can be soft (some are pastel pinks), so overdue pins use a fixed, loud red.
 const URGENT = RGBA.fromHex("#ff3b30")
-const ON_URGENT = RGBA.fromHex("#ffffff")
 const RETRY_MS = 5_000
+const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const
 
-type State = { items: Pin[]; configured: boolean; problem?: { text: string; auth: boolean } }
+type State = { items: Pin[]; configured: boolean; today?: string; problem?: { text: string; auth: boolean } }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
@@ -28,23 +38,48 @@ function createTodos(ctx: Context) {
   const options = () => ({ location: ctx.location })
   const [state, setState] = createSignal<State>()
   const [unreachable, setUnreachable] = createSignal(false)
-  const [now, setNow] = createSignal(Date.now())
+  const [today, setToday] = createSignal(localDateString())
+  const [frame, setFrame] = createSignal(0)
+  // Tracks sessions viewed locally in this TUI so unread clears immediately while `session.viewed` propagates.
+  const [viewedAt, setViewedAt] = createSignal<Record<string, number>>({})
 
   const toast = (text: string, variant: "info" | "success" | "warning" | "error" = "info") =>
     ctx.ui.toast.show({ title: "Linear TODOs", message: text, variant })
+
+  const syncSession = (sessionID: string) => {
+    void ctx.data.session.sync(sessionID).catch(() => {})
+    void ctx.data.session.permission.sync(sessionID).catch(() => {})
+    void ctx.data.session.form.sync(sessionID).catch(() => {})
+    // Also fetch child subagents so `ctx.data.session.family(sessionID)` reflects running children.
+    void ctx.client.session
+      .list({ parentID: sessionID, limit: 50 })
+      .then((res) => {
+        for (const child of res.data) {
+          void ctx.data.session.sync(child.id).catch(() => {})
+          void ctx.data.session.permission.sync(child.id).catch(() => {})
+          void ctx.data.session.form.sync(child.id).catch(() => {})
+        }
+      })
+      .catch(() => {})
+  }
 
   let retry: ReturnType<typeof setTimeout> | undefined
   const load = async () => {
     clearTimeout(retry)
     try {
-      setState((await rpc().list({}, options())) as State)
+      const next = (await rpc().list({}, options())) as State
+      setState(next)
+      if (next.today) setToday(next.today)
       setUnreachable(false)
+      for (const pin of next.items) {
+        if (pin.sessionID) syncSession(pin.sessionID)
+      }
     } catch {
       // The server part may still be loading; try again shortly.
       setUnreachable(true)
       retry = setTimeout(() => void load(), RETRY_MS)
     }
-    setNow(Date.now())
+    setToday(localDateString())
   }
 
   const run = async (label: string, task: () => Promise<unknown>) => {
@@ -64,9 +99,34 @@ function createTodos(ctx: Context) {
 
   const unpin = (pin: Pin) => run(`Couldn't unpin ${pin.identifier}`, () => rpc().unpin({ id: pin.id }, options()))
 
+  const openSession = (sessionID: string) => {
+    setViewedAt((prev) => ({ ...prev, [sessionID]: Date.now() }))
+    ctx.ui.router.navigate({ type: "session", sessionID })
+  }
+
+  const promptDueDate = async (identifier: string): Promise<string | undefined> => {
+    let value = ""
+    let problem: string | undefined
+    while (true) {
+      const entered = (
+        await ctx.ui.dialog.prompt({
+          title: `Due date for ${identifier}`,
+          description: problem ?? 'This issue has no due date in Linear. Enter YYYY-MM-DD, "today", or "tomorrow".',
+          placeholder: today(),
+          value,
+        })
+      )?.trim()
+      if (!entered) return undefined
+      value = entered
+      const parsed = parseDueDateInput(entered, today())
+      if (parsed) return parsed
+      problem = `Couldn't parse "${entered}". Enter YYYY-MM-DD, "today", or "tomorrow".`
+    }
+  }
+
   /**
-   * Asks for an issue and pins it. When Linear can't find it or it's closed, the dialog opens again with the reason
-   * and the text kept, until the issue is pinned or the dialog is dismissed.
+   * Asks for an issue and pins it. If the issue has no due date in Linear, asks for a due date and sets it in Linear.
+   * When Linear can't find the issue or it's closed, the dialog opens again with the reason and the text kept.
    */
   const promptPin = async () => {
     let value = ""
@@ -83,9 +143,22 @@ function createTodos(ctx: Context) {
       if (!entered) return
       value = entered
       try {
-        const result = (await rpc().pin({ reference: entered }, options())) as { status: string; message: string }
-        if (result.status === "pinned" || result.status === "already_pinned") {
-          toast(result.message, result.status === "pinned" ? "success" : "info")
+        let result = (await rpc().pin({ reference: entered }, options())) as {
+          status: string
+          identifier?: string
+          message: string
+        }
+        if (result.status === "missing_due_date") {
+          const dueDate = await promptDueDate(result.identifier ?? entered)
+          if (!dueDate) return
+          result = (await rpc().pin({ reference: entered, dueDate }, options())) as {
+            status: string
+            identifier?: string
+            message: string
+          }
+        }
+        if (result.status === "pinned" || result.status === "already_pinned" || result.status === "updated") {
+          toast(result.message, result.status === "already_pinned" ? "info" : "success")
           await load()
           return
         }
@@ -123,51 +196,147 @@ function createTodos(ctx: Context) {
   }
 
   const actions = (pin: Pin) =>
-    ctx.ui.dialog.show(() => (
-      <ActionMenu
-        ctx={ctx}
-        title={`${pin.identifier} ${pin.title}`}
-        onPick={(choice) => {
-          ctx.ui.dialog.clear()
-          if (choice === "done") void complete(pin)
-          else if (choice === "unpin") void unpin(pin)
-          else openUrl(pin.url)
-        }}
-      />
-    ))
+    ctx.ui.dialog.show(() => {
+      const choices: readonly ActionItem[] = [
+        ...(pin.sessionID ? [{ title: "Open session", value: "session" as const }] : []),
+        ...BASE_ACTIONS,
+      ]
+      return (
+        <ActionMenu
+          ctx={ctx}
+          title={`${pin.identifier} ${pin.title}`}
+          actions={choices}
+          onPick={(choice) => {
+            ctx.ui.dialog.clear()
+            if (choice === "session" && pin.sessionID) openSession(pin.sessionID)
+            else if (choice === "done") void complete(pin)
+            else if (choice === "unpin") void unpin(pin)
+            else openUrl(pin.url)
+          }}
+        />
+      )
+    })
+
+  /** Reactive status of a pin's linked OpenCode session, or `undefined` if no session is linked. */
+  const sessionState = (pin: Pin): SessionState | undefined => {
+    const id = pin.sessionID
+    if (!id) return undefined
+    const route = ctx.ui.router.current()
+    const viewing = route.type === "session" && (route.sessionID === id || ctx.data.session.root(route.sessionID) === id)
+    const family = ctx.data.session.family(id)
+    const members = family.length ? family : [id]
+    const info = ctx.data.session.get(id)
+    const attention = members.some(
+      (member) => (ctx.data.session.permission.list(member)?.length ?? 0) > 0 || (ctx.data.session.form.list(member)?.length ?? 0) > 0,
+    )
+    const running = members.some((member) => {
+      if (ctx.data.session.status(member) === "running") return true
+      const item = ctx.data.session.get(member)
+      return item ? (item.time.busy ?? 0) > (item.time.idle ?? 0) : false
+    })
+    const localViewed = viewing ? Date.now() : (viewedAt()[id] ?? 0)
+    const serverViewed = info?.time.viewed ?? 0
+    return classifySession(
+      {
+        running,
+        attention,
+        outcome: info?.outcome,
+        idleAt: info?.time.idle,
+        viewedAt: Math.max(serverViewed, localViewed),
+      },
+      pin.sessionLinkedAt ?? 0,
+    )
+  }
+
+  // Record when the user navigates to a linked session so unread clears immediately,
+  // and keep it marked read while they stay inside it (e.g. if a run finishes while viewing).
+  createEffect(() => {
+    const route = ctx.ui.router.current()
+    if (route.type !== "session") return
+    const root = ctx.data.session.root(route.sessionID)
+    const matched = (state()?.items ?? []).find((pin) => pin.sessionID === route.sessionID || pin.sessionID === root)
+    if (!matched?.sessionID) return
+    const info = ctx.data.session.get(matched.sessionID)
+    const at = Math.max(Date.now(), info?.time.idle ?? 0)
+    setViewedAt((prev) => ({ ...prev, [matched.sessionID!]: Math.max(prev[matched.sessionID!] ?? 0, at) }))
+  })
+
+  // Keep linked session info and child subagent state fresh as OpenCode events arrive.
+  const isLinked = (sessionID: string) => {
+    const root = ctx.data.session.root(sessionID)
+    return (state()?.items ?? []).some((pin) => pin.sessionID === sessionID || pin.sessionID === root)
+  }
+  const stopSessionEvents = [
+    ctx.data.on("session.created", (event) => {
+      const parent = event.data.parentID
+      if (parent && isLinked(parent)) {
+        void ctx.data.session.sync(event.data.sessionID).catch(() => {})
+      }
+    }),
+    ctx.data.on("session.execution.started", (event) => {
+      if (isLinked(event.data.sessionID)) void ctx.data.session.sync(event.data.sessionID).catch(() => {})
+    }),
+    ctx.data.on("session.execution.succeeded", (event) => {
+      if (isLinked(event.data.sessionID)) void ctx.data.session.sync(event.data.sessionID).catch(() => {})
+    }),
+    ctx.data.on("session.execution.failed", (event) => {
+      if (isLinked(event.data.sessionID)) void ctx.data.session.sync(event.data.sessionID).catch(() => {})
+    }),
+    ctx.data.on("session.execution.interrupted", (event) => {
+      if (isLinked(event.data.sessionID)) void ctx.data.session.sync(event.data.sessionID).catch(() => {})
+    }),
+    ctx.data.on("session.viewed", (event) => {
+      if (isLinked(event.data.sessionID)) void ctx.data.session.sync(event.data.sessionID).catch(() => {})
+    }),
+  ]
+
+  // Only tick the spinner interval while at least one linked session is working.
+  let spinTimer: ReturnType<typeof setInterval> | undefined
+  createEffect(() => {
+    const anyWorking = (state()?.items ?? []).some((pin) => sessionState(pin) === "working")
+    if (anyWorking && !spinTimer) {
+      spinTimer = setInterval(() => setFrame((n) => (n + 1) % SPINNER.length), 100)
+    } else if (!anyWorking && spinTimer) {
+      clearInterval(spinTimer)
+      spinTimer = undefined
+    }
+  })
 
   const stopEvents = rpc().events.on("changed", (event) => {
     const closed = (event.data as { closed?: string[] }).closed
-    if (closed?.length) toast(`Closed in Linear, so unpinned: ${closed.join(", ")}`, "success")
+    if (closed?.length) toast(`Unpinned: ${closed.join(", ")}`, "success")
     void load()
   })
-  const clock = setInterval(() => setNow(Date.now()), 60_000)
+  const clock = setInterval(() => setToday(localDateString()), 60_000)
   void load()
 
   const dispose = () => {
     stopEvents()
+    for (const stop of stopSessionEvents) stop()
     clearInterval(clock)
+    if (spinTimer) clearInterval(spinTimer)
     clearTimeout(retry)
   }
 
-  return { state, unreachable, now, load, refresh, promptKey, promptPin, actions, dispose }
+  return { state, unreachable, today, frame, sessionState, load, refresh, promptKey, promptPin, actions, dispose }
 }
 
 type Todos = ReturnType<typeof createTodos>
 
-const ACTIONS = [
+const BASE_ACTIONS = [
   { title: "Mark done", value: "done" },
   { title: "Unpin", value: "unpin" },
   { title: "Open in Linear", value: "open" },
 ] as const
 
-type Action = (typeof ACTIONS)[number]["value"]
+type Action = "session" | (typeof BASE_ACTIONS)[number]["value"]
+type ActionItem = { readonly title: string; readonly value: Action }
 
 /** What to do with one pin. A plain list: the built-in select dialog always adds a search field. */
-function ActionMenu(props: { ctx: Context; title: string; onPick: (action: Action) => void }) {
+function ActionMenu(props: { ctx: Context; title: string; actions: readonly ActionItem[]; onPick: (action: Action) => void }) {
   const theme = props.ctx.theme
   const [selected, setSelected] = createSignal(0)
-  const move = (step: number) => setSelected((index) => (index + step + ACTIONS.length) % ACTIONS.length)
+  const move = (step: number) => setSelected((index) => (index + step + props.actions.length) % props.actions.length)
 
   props.ctx.keymap.layer(() => ({
     mode: "modal",
@@ -175,7 +344,7 @@ function ActionMenu(props: { ctx: Context; title: string; onPick: (action: Actio
     commands: [
       { bind: "up", title: "Previous action", group: "Linear TODOs", run: () => move(-1) },
       { bind: "down", title: "Next action", group: "Linear TODOs", run: () => move(1) },
-      { bind: "return", title: "Run action", group: "Linear TODOs", run: () => props.onPick(ACTIONS[selected()]!.value) },
+      { bind: "return", title: "Run action", group: "Linear TODOs", run: () => props.onPick(props.actions[selected()]!.value) },
     ],
   }))
 
@@ -190,7 +359,7 @@ function ActionMenu(props: { ctx: Context; title: string; onPick: (action: Actio
         </text>
       </box>
       <box>
-        <For each={ACTIONS}>
+        <For each={props.actions}>
           {(action, index) => {
             const active = () => index() === selected()
             return (
@@ -217,7 +386,7 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
   const theme = ctx.theme
   const items = () => todos.state()?.items ?? []
   const configured = () => todos.state()?.configured ?? false
-  const stale = () => items().filter((pin) => isStale(pin, todos.now())).length
+  const overdueCount = () => items().filter((pin) => isOverdue(pin, todos.today())).length
 
   return (
     <box flexShrink={0}>
@@ -226,9 +395,9 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
           <span style={{ fg: theme.text.base }}>
             <b>Linear TODOs</b>
           </span>
-          <Show when={configured() && stale()}>
+          <Show when={configured() && overdueCount()}>
             <span style={{ fg: URGENT }}>
-              <b>{`  ${stale()} overdue`}</b>
+              <b>{`  ${overdueCount()} overdue`}</b>
             </span>
           </Show>
         </text>
@@ -249,55 +418,141 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
         >
           <For each={items()}>
             {(pin) => {
-              const overdue = () => isStale(pin, todos.now())
+              const due = () => dueStatus(pin, todos.today())
+              const session = () => todos.sessionState(pin)
+              const sessionBadge = () => {
+                switch (session()) {
+                  case "working":
+                    return (
+                      <span style={{ fg: theme.text.action.primary.base }}>
+                        <b>{`${SPINNER[todos.frame()]} `}</b>
+                      </span>
+                    )
+                  case "attention":
+                    return (
+                      <span style={{ fg: theme.text.feedback.warning.base }}>
+                        <b>{"! "}</b>
+                      </span>
+                    )
+                  case "unread":
+                    return (
+                      <span style={{ fg: theme.text.action.primary.base }}>
+                        <b>{"● "}</b>
+                      </span>
+                    )
+                  case "error":
+                    return (
+                      <span style={{ fg: theme.text.feedback.error.base }}>
+                        <b>{"● "}</b>
+                      </span>
+                    )
+                  case "idle":
+                    return <span style={{ fg: theme.text.faint }}>{"◦ "}</span>
+                  default:
+                    return null
+                }
+              }
+              const sessionDetail = () => {
+                switch (session()) {
+                  case "attention":
+                    return (
+                      <>
+                        <span style={{ fg: theme.text.feedback.warning.base }}>
+                          <b>Needs input</b>
+                        </span>
+                        {" · "}
+                      </>
+                    )
+                  case "unread":
+                    return (
+                      <>
+                        <span style={{ fg: theme.text.action.primary.base }}>
+                          <b>Unread</b>
+                        </span>
+                        {" · "}
+                      </>
+                    )
+                  case "error":
+                    return (
+                      <>
+                        <span style={{ fg: theme.text.feedback.error.base }}>
+                          <b>Error</b>
+                        </span>
+                        {" · "}
+                      </>
+                    )
+                  default:
+                    return null
+                }
+              }
+              const dueDetail = () => {
+                switch (due()) {
+                  case "overdue":
+                    return (
+                      <>
+                        <span style={{ fg: URGENT }}>
+                          <b>⚠ OVERDUE</b>
+                        </span>
+                        {" · "}
+                      </>
+                    )
+                  case "today":
+                    return (
+                      <>
+                        <span style={{ fg: theme.text.feedback.warning.base }}>
+                          <b>Due today</b>
+                        </span>
+                        {" · "}
+                      </>
+                    )
+                  case "upcoming":
+                    return pin.dueDate ? (
+                      <>
+                        <span style={{ fg: theme.text.muted }}>{formatDueDate(pin.dueDate, todos.today())}</span>
+                        {" · "}
+                      </>
+                    ) : null
+                  default:
+                    return null
+                }
+              }
               const state = () => {
                 const style = stateStyle(pin)
-                return (
-                  <span style={{ fg: RGBA.fromHex(style.color) }}>
-                    {overdue() ? <b>{`${style.icon} ${pin.stateName}`}</b> : `${style.icon} ${pin.stateName}`}
-                  </span>
-                )
+                return <span style={{ fg: RGBA.fromHex(style.color) }}>{`${style.icon} ${pin.stateName}`}</span>
               }
-              const detail = () =>
-                overdue() ? (
-                  <>
-                    <b>⚠ OVERDUE</b>
-                    {" · "}
-                    {state()}
-                  </>
-                ) : (
-                  state()
-                )
-              const id = () =>
-                overdue() ? (
-                  <span style={{ fg: ON_URGENT, bg: URGENT }}>
-                    <b>{` ${pin.identifier} `}</b>
-                  </span>
-                ) : (
-                  <span style={{ fg: theme.text.muted }}>
-                    <b>{pin.identifier}</b>
-                  </span>
-                )
-              const title = () => (overdue() ? <b>{` ${pin.title}`}</b> : ` ${pin.title}`)
+              const detail = () => (
+                <>
+                  {sessionDetail()}
+                  {dueDetail()}
+                  {state()}
+                </>
+              )
+              const id = () => (
+                <span style={{ fg: theme.text.muted }}>
+                  <b>{pin.identifier}</b>
+                </span>
+              )
               return (
                 <Show
                   when={props.wide}
                   fallback={
                     <box marginTop={1} onMouseUp={() => void todos.actions(pin)}>
-                      <text fg={overdue() ? URGENT : theme.text.base}>
+                      <text fg={theme.text.base}>
+                        {sessionBadge()}
                         {id()}
-                        {title()}
+                        {` ${pin.title}`}
                       </text>
-                      <text fg={overdue() ? URGENT : theme.text.muted}>{detail()}</text>
+                      <text fg={theme.text.muted}>{detail()}</text>
                     </box>
                   }
                 >
                   <box flexDirection="row" gap={2} onMouseUp={() => void todos.actions(pin)}>
-                    <text flexGrow={1} flexShrink={1} minWidth={0} wrapMode="none" fg={overdue() ? URGENT : theme.text.base}>
+                    <text flexGrow={1} flexShrink={1} minWidth={0} wrapMode="none" fg={theme.text.base}>
+                      {sessionBadge()}
                       {id()}
-                      {title()}
+                      {` ${pin.title}`}
                     </text>
-                    <text flexShrink={0} wrapMode="none" fg={overdue() ? URGENT : theme.text.muted}>
+                    <text flexShrink={0} wrapMode="none" fg={theme.text.muted}>
                       {detail()}
                     </text>
                   </box>

@@ -7,11 +7,21 @@ export type Issue = {
   identifier: string
   title: string
   url: string
+  priority?: number
+  dueDate?: string | null
   state: { name: string; type: string; color: string }
   team: { id: string; key: string }
   assignee?: { id: string; name: string } | null
   archivedAt?: string | null
   trashed?: boolean | null
+}
+
+export type Attachment = {
+  id: string
+  title: string
+  subtitle?: string | null
+  url: string
+  metadata?: Record<string, unknown> | null
 }
 
 export class LinearError extends Error {
@@ -24,7 +34,7 @@ export class LinearError extends Error {
 }
 
 const ISSUE_FIELDS = `
-  id identifier title url archivedAt trashed
+  id identifier title url priority dueDate archivedAt trashed
   state { name type color }
   team { id key }
   assignee { id name }
@@ -123,6 +133,65 @@ export function createLinear(apiKey: string, fetcher: typeof fetch = fetch) {
         }
       }
       return result
+    },
+
+    /** Updates fields on an issue (e.g. `priority`, `dueDate`) and returns the updated issue. */
+    async update(id: string, input: { priority?: number; dueDate?: string | null }, signal?: AbortSignal) {
+      const updated = await request<{ issueUpdate: { success: boolean; issue: Issue } }>(
+        `mutation ($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success issue { ${ISSUE_FIELDS} } } }`,
+        { id, input },
+        signal,
+      )
+      if (!updated.issueUpdate.success) throw new LinearError("Linear didn't update the issue", "api")
+      return updated.issueUpdate.issue
+    },
+
+    /**
+     * Syncs an OpenCode session attachment on the issue so the link is bidirectional.
+     * Passing `session` creates/replaces the OpenCode attachment; passing `null` removes any OpenCode attachment.
+     */
+    async syncSessionAttachment(
+      issueId: string,
+      session: { id: string; title?: string } | null,
+      signal?: AbortSignal,
+    ) {
+      const existing = await request<{ issue: { attachments: { nodes: Attachment[] } } }>(
+        `query ($id: String!) { issue(id: $id) { attachments { nodes { id title subtitle url metadata } } } }`,
+        { id: issueId },
+        signal,
+      )
+      const ours = existing.issue.attachments.nodes.filter(
+        (att) => att.url.startsWith("opencode://session/") || Boolean(att.metadata && "opencodeSessionId" in att.metadata),
+      )
+      const targetUrl = session ? `opencode://session/${session.id}` : undefined
+      // Remove any outdated OpenCode attachments (or all of them when unlinking).
+      for (const att of ours) {
+        if (targetUrl && att.url === targetUrl) continue
+        await request<{ attachmentDelete: { success: boolean } }>(
+          `mutation ($id: String!) { attachmentDelete(id: $id) { success } }`,
+          { id: att.id },
+          signal,
+        )
+      }
+      if (!session || !targetUrl) return
+      const title = session.title?.trim() ? `OpenCode: ${session.title.trim()}` : `OpenCode session ${session.id}`
+      const subtitle = session.id
+      const metadata = { opencodeSessionId: session.id }
+      const matching = ours.find((att) => att.url === targetUrl)
+      if (matching) {
+        if (matching.title === title && matching.subtitle === subtitle && matching.metadata?.opencodeSessionId === session.id) return
+        await request<{ attachmentUpdate: { success: boolean } }>(
+          `mutation ($id: String!, $input: AttachmentUpdateInput!) { attachmentUpdate(id: $id, input: $input) { success } }`,
+          { id: matching.id, input: { title, subtitle, metadata } },
+          signal,
+        )
+        return
+      }
+      await request<{ attachmentCreate: { success: boolean } }>(
+        `mutation ($input: AttachmentCreateInput!) { attachmentCreate(input: $input) { success } }`,
+        { input: { issueId, title, subtitle, url: targetUrl, metadata } },
+        signal,
+      )
     },
 
     /** Moves the issue to its team's first completed state and returns the updated issue. */

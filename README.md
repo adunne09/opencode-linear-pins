@@ -2,15 +2,16 @@
 
 OpenCode plugin that keeps Linear issues pinned as your TODOs, with no limit on how many. They show under **Linear TODOs** in the session sidebar and on the home screen, and OpenCode manages them with tools.
 
-- **Pin and unpin through OpenCode:** sessions get three Code Mode tools in the `linear_todos` namespace. Ask OpenCode something like "pin ENG-42 to my TODOs" or "what's on my TODOs?".
-  - `list` lists the pins.
-  - `pin` pins issues by identifier (`ENG-123`) or URL. Issues Linear can't find, and done, canceled, duplicate, archived or deleted ones, are refused. Pinning an issue that's already pinned changes nothing.
-  - `unpin` unpins issues without changing them in Linear.
-- **Pin from the TUI:** click **+** beside **Linear TODOs**, or run `/pin-linear-todo`, and enter an issue ID or URL. The server checks it with Linear and refuses it the same way the tool does; the dialog then reopens with the reason so you can fix it.
-- **Act on a pin:** click it in the sidebar or on the home screen to mark it done (moves it to the team's first completed state), unpin it, or open it in Linear.
-- **Automatic removal:** every 60 seconds the server checks the pins against Linear. An issue is unpinned when it's completed, canceled, a duplicate, archived, or deleted. Nothing else removes a pin.
-- **State:** each pin shows its Linear state in Linear's color, with an icon: ◌ backlog, ○ todo, ◐ in progress.
-- **Overdue:** a pin that has been in the list for 24 hours or more turns bright red and is counted in the header.
+- **Pin and unpin through OpenCode:** sessions get four Code Mode tools in the `linear_todos` namespace. Ask OpenCode something like "pin ENG-42 to my TODOs" or "what's on my TODOs?".
+  - `list` lists the pins (sorted by due date), including due dates, overdue/due-today flags, and any linked OpenCode session ID and status.
+  - `pin` pins issues by identifier (`ENG-123`) or URL. Every pinned issue must have a due date: pass `dueDate` (`YYYY-MM-DD`, `"today"`, or `"tomorrow"`) if the issue doesn't have one in Linear (passing `dueDate` on an issue that already has one updates it in Linear). Newly pinned issues are automatically set to **Urgent** priority in Linear. Optionally pass `sessionId` (or `"current"` for the calling session) to link a session bidirectionally (also creates an OpenCode session attachment in Linear). Unknown, closed, archived, deleted, and undated issues are refused.
+  - `set_session` links, replaces, or clears (`null`) the OpenCode session associated with an already-pinned issue (at most one session per pin) and syncs the OpenCode session attachment on the Linear issue.
+  - `unpin` unpins issues without changing their priority, due date, or state in Linear.
+- **Pin from the TUI:** click **+** beside **Linear TODOs**, or run `/pin-linear-todo`, and enter an issue ID or URL. If the issue has no due date in Linear, a follow-up prompt asks for one (`YYYY-MM-DD`, `"today"`, or `"tomorrow"`) and saves it to Linear before pinning.
+- **Linked session status:** pins linked to an OpenCode session show live status in the sidebar and home screen — an animated spinner (`⠋`) while the session or a subagent is running, `! Needs input` when waiting on a permission or question, `● Unread` / `● Error` after a run finishes until you view the session, and a subtle `◦` icon when idle and read. Deleting the session clears the link and its Linear attachment without unpinning the issue.
+- **Act on a pin:** click it in the sidebar or on the home screen to open its linked session (when one is attached), mark it done (moves it to the team's first completed state), unpin it, or open it in Linear.
+- **Automatic removal:** every 60 seconds the server checks the pins against Linear. An issue is unpinned when it's completed, canceled, a duplicate, archived, deleted, or has its due date removed in Linear.
+- **State & due dates:** pins are sorted by due date (earliest first). Each pin shows its Linear state in Linear's color (◌ backlog, ○ todo, ◐ in progress) alongside its due status: a bright red **⚠ OVERDUE** tag (counted in the header) once past due, a warning-colored **Due today**, or a muted upcoming date (**Due tomorrow**, **Due Dec 18**). The issue ID and title stay in normal styling.
 
 The list lives in the OpenCode server's plugin storage, so every directory, session and open TUI shows the same list.
 
