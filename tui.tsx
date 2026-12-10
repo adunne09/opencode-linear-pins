@@ -26,6 +26,22 @@ type State = { items: Pin[]; configured: boolean; today?: string; problem?: { te
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
+type DisplayPrefs = {
+  showSession: boolean
+  showStatus: boolean
+  showDueDate: boolean
+}
+
+const DEFAULT_DISPLAY: DisplayPrefs = {
+  showSession: true,
+  showStatus: true,
+  showDueDate: true,
+}
+
+function readBoolOption(value: unknown, fallback: boolean) {
+  return typeof value === "boolean" ? value : fallback
+}
+
 function openUrl(url: string) {
   const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer" : "xdg-open"
   try {
@@ -42,6 +58,21 @@ function createTodos(ctx: Context) {
   const [frame, setFrame] = createSignal(0)
   // Tracks sessions viewed locally in this TUI so unread clears immediately while `session.viewed` propagates.
   const [viewedAt, setViewedAt] = createSignal<Record<string, number>>({})
+  const [display, updateDisplay] = ctx.storage.store<DisplayPrefs>("display", {
+    initial: {
+      showSession: readBoolOption(ctx.options.showSession, DEFAULT_DISPLAY.showSession),
+      showStatus: readBoolOption(ctx.options.showStatus, DEFAULT_DISPLAY.showStatus),
+      showDueDate: readBoolOption(ctx.options.showDueDate, DEFAULT_DISPLAY.showDueDate),
+    },
+  })
+
+  const toggleDisplay = (key: keyof DisplayPrefs) =>
+    void updateDisplay((draft) => {
+      draft[key] = !draft[key]
+    })
+
+  const openSettings = () =>
+    ctx.ui.dialog.show(() => <SettingsMenu ctx={ctx} display={display} onToggle={toggleDisplay} />)
 
   const toast = (text: string, variant: "info" | "success" | "warning" | "error" = "info") =>
     ctx.ui.toast.show({ title: "Linear TODOs", message: text, variant })
@@ -325,7 +356,23 @@ function createTodos(ctx: Context) {
     clearTimeout(retry)
   }
 
-  return { state, unreachable, today, frame, isCurrentSession, sessionState, load, refresh, promptKey, promptPin, actions, dispose }
+  return {
+    state,
+    unreachable,
+    today,
+    frame,
+    display,
+    isCurrentSession,
+    sessionState,
+    openSession,
+    openSettings,
+    load,
+    refresh,
+    promptKey,
+    promptPin,
+    actions,
+    dispose,
+  }
 }
 
 type Todos = ReturnType<typeof createTodos>
@@ -338,6 +385,72 @@ const BASE_ACTIONS = [
 
 type Action = "session" | (typeof BASE_ACTIONS)[number]["value"]
 type ActionItem = { readonly title: string; readonly value: Action }
+
+const DISPLAY_SETTINGS: ReadonlyArray<{ readonly key: keyof DisplayPrefs; readonly label: string; readonly description: string }> = [
+  { key: "showSession", label: "Session link (ses→)", description: "Show clickable ses→ link on pins with a linked session" },
+  { key: "showStatus", label: "Linear status", description: "Show the Linear workflow state on each pin" },
+  { key: "showDueDate", label: "Due date", description: "Show overdue, due today, and upcoming dates" },
+]
+
+/** Toggle which details appear on pinned Linear TODO items. Persisted in TUI plugin storage. */
+function SettingsMenu(props: { ctx: Context; display: DisplayPrefs; onToggle: (key: keyof DisplayPrefs) => void }) {
+  const theme = props.ctx.theme
+  const [selected, setSelected] = createSignal(0)
+  const move = (step: number) => setSelected((index) => (index + step + DISPLAY_SETTINGS.length) % DISPLAY_SETTINGS.length)
+  const toggleSelected = () => props.onToggle(DISPLAY_SETTINGS[selected()]!.key)
+
+  props.ctx.keymap.layer(() => ({
+    mode: "modal",
+    priority: 10,
+    commands: [
+      { bind: "up", title: "Previous setting", group: "Linear TODOs", run: () => move(-1) },
+      { bind: "down", title: "Next setting", group: "Linear TODOs", run: () => move(1) },
+      { bind: "space", title: "Toggle setting", group: "Linear TODOs", run: toggleSelected },
+      { bind: "return", title: "Toggle setting", group: "Linear TODOs", run: toggleSelected },
+    ],
+  }))
+
+  return (
+    <box paddingLeft={2} paddingRight={2} paddingBottom={1} gap={1}>
+      <box flexDirection="row" justifyContent="space-between" gap={2}>
+        <text flexShrink={1} fg={theme.text.base}>
+          <b>Linear TODOs display settings</b>
+        </text>
+        <text flexShrink={0} fg={theme.text.muted} onMouseUp={() => props.ctx.ui.dialog.clear()}>
+          esc
+        </text>
+      </box>
+      <box>
+        <For each={DISPLAY_SETTINGS}>
+          {(item, index) => {
+            const active = () => index() === selected()
+            const enabled = () => props.display[item.key]
+            return (
+              <box
+                flexDirection="row"
+                justifyContent="space-between"
+                gap={2}
+                paddingLeft={1}
+                paddingRight={1}
+                backgroundColor={active() ? theme.background.action.primary.focused : RGBA.fromInts(0, 0, 0, 0)}
+                onMouseOver={() => setSelected(index())}
+                onMouseUp={() => props.onToggle(item.key)}
+              >
+                <text fg={active() ? theme.text.action.primary.focused : theme.text.base}>
+                  {`${enabled() ? "[x]" : "[ ]"} ${item.label}`}
+                </text>
+                <text flexShrink={0} fg={active() ? theme.text.action.primary.focused : theme.text.muted}>
+                  {enabled() ? "on" : "off"}
+                </text>
+              </box>
+            )
+          }}
+        </For>
+      </box>
+      <text fg={theme.text.muted}>{DISPLAY_SETTINGS[selected()]!.description}</text>
+    </box>
+  )
+}
 
 /** What to do with one pin. A plain list: the built-in select dialog always adds a search field. */
 function ActionMenu(props: { ctx: Context; title: string; actions: readonly ActionItem[]; onPick: (action: Action) => void }) {
@@ -402,16 +515,21 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
           <span style={{ fg: theme.text.base }}>
             <b>Linear TODOs</b>
           </span>
-          <Show when={configured() && overdueCount()}>
+          <Show when={configured() && todos.display.showDueDate && overdueCount()}>
             <span style={{ fg: URGENT }}>
               <b>{`  ${overdueCount()} overdue`}</b>
             </span>
           </Show>
         </text>
         <Show when={configured()}>
-          <text flexShrink={0} fg={theme.text.action.primary.base} onMouseUp={() => void todos.promptPin()}>
-            <b>+</b>
-          </text>
+          <box flexDirection="row" gap={1} flexShrink={0}>
+            <text fg={theme.text.muted} onMouseUp={() => todos.openSettings()}>
+              ⚙
+            </text>
+            <text fg={theme.text.action.primary.base} onMouseUp={() => void todos.promptPin()}>
+              <b>+</b>
+            </text>
+          </box>
         </Show>
       </box>
       <Show when={todos.state()} fallback={<text fg={theme.text.muted}>{todos.unreachable() ? "Waiting for the OpenCode server…" : "Loading…"}</text>}>
@@ -428,11 +546,15 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
               const due = () => dueStatus(pin, todos.today())
               const session = () => todos.sessionState(pin)
               const current = () => !props.wide && todos.isCurrentSession(pin)
+              const showDue = () => todos.display.showDueDate && due() !== "none"
+              const showStatus = () => todos.display.showStatus
+              const showSessionLink = () => todos.display.showSession && Boolean(pin.sessionID)
+              const showDetailRow = () => showDue() || showStatus() || showSessionLink()
               const sessionBadge = () => {
                 switch (session()) {
                   case "working":
                     return (
-                      <span style={{ fg: theme.hue.interactive[200] }}>
+                      <span style={{ fg: theme.text.action.primary.selected }}>
                         <b>{`${SPINNER[todos.frame()]} `}</b>
                       </span>
                     )
@@ -444,7 +566,7 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                     )
                   case "unread":
                     return (
-                      <span style={{ fg: theme.hue.accent[200] }}>
+                      <span style={{ fg: theme.text.action.primary.selected }}>
                         <b>{"● "}</b>
                       </span>
                     )
@@ -454,55 +576,60 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                         <b>{"● "}</b>
                       </span>
                     )
-                  case "idle":
-                    return current() ? null : <span style={{ fg: theme.text.faint }}>{"◦ "}</span>
                   default:
                     return null
                 }
               }
               const dueDetail = () => {
+                if (!todos.display.showDueDate) return null
                 switch (due()) {
                   case "overdue":
                     return (
-                      <>
-                        <span style={{ fg: URGENT }}>
-                          <b>⚠ OVERDUE</b>
-                        </span>
-                        {" · "}
-                      </>
+                      <span style={{ fg: URGENT }}>
+                        <b>⚠ OVERDUE</b>
+                      </span>
                     )
                   case "today":
                     return (
-                      <>
-                        <span style={{ fg: theme.text.feedback.warning.base }}>
-                          <b>Due today</b>
-                        </span>
-                        {" · "}
-                      </>
+                      <span style={{ fg: theme.text.feedback.warning.base }}>
+                        <b>Due today</b>
+                      </span>
                     )
                   case "upcoming":
-                    return pin.dueDate ? (
-                      <>
-                        <span style={{ fg: theme.text.muted }}>{formatDueDate(pin.dueDate, todos.today())}</span>
-                        {" · "}
-                      </>
-                    ) : null
+                    return pin.dueDate ? <span style={{ fg: theme.text.muted }}>{formatDueDate(pin.dueDate, todos.today())}</span> : null
                   default:
                     return null
                 }
               }
               const state = () => {
+                if (!todos.display.showStatus) return null
                 const style = stateStyle(pin)
                 return <span style={{ fg: RGBA.fromHex(style.color) }}>{`${style.icon} ${pin.stateName}`}</span>
               }
               const detail = () => (
                 <>
                   {dueDetail()}
+                  <Show when={showDue() && showStatus()}>{" · "}</Show>
                   {state()}
                 </>
               )
+              const sessionLink = () => (
+                <Show when={showSessionLink()}>
+                  <text
+                    flexShrink={0}
+                    wrapMode="none"
+                    fg={current() ? theme.text.action.primary.selected : theme.text.muted}
+                    onMouseUp={(event) => {
+                      event.stopPropagation()
+                      if (pin.sessionID) todos.openSession(pin.sessionID)
+                    }}
+                  >
+                    ses→
+                  </text>
+                </Show>
+              )
               const id = () => (
-                <span style={{ fg: current() ? theme.hue.accent[200] : theme.text.muted }}>
+                <span style={{ fg: current() ? theme.text.action.primary.selected : theme.text.muted }}>
                   <b>{pin.identifier}</b>
                 </span>
               )
@@ -513,7 +640,7 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                     <box
                       marginTop={1}
                       border={current() ? ["left"] : undefined}
-                      borderColor={current() ? theme.hue.accent[200] : undefined}
+                      borderColor={current() ? theme.text.action.primary.selected : undefined}
                       paddingLeft={current() ? 1 : 0}
                       backgroundColor={current() ? theme.background.raised.base : RGBA.fromInts(0, 0, 0, 0)}
                       onMouseUp={() => void todos.actions(pin)}
@@ -523,7 +650,14 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                         {id()}
                         {` ${pin.title}`}
                       </text>
-                      <text fg={theme.text.muted}>{detail()}</text>
+                      <Show when={showDetailRow()}>
+                        <box flexDirection="row" justifyContent="space-between" gap={1}>
+                          <text flexShrink={1} fg={theme.text.muted}>
+                            {detail()}
+                          </text>
+                          {sessionLink()}
+                        </box>
+                      </Show>
                     </box>
                   }
                 >
@@ -533,9 +667,16 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                       {id()}
                       {` ${pin.title}`}
                     </text>
-                    <text flexShrink={0} wrapMode="none" fg={theme.text.muted}>
-                      {detail()}
-                    </text>
+                    <Show when={showDetailRow()}>
+                      <box flexDirection="row" gap={1} flexShrink={0}>
+                        <Show when={showDue() || showStatus()}>
+                          <text flexShrink={0} wrapMode="none" fg={theme.text.muted}>
+                            {detail()}
+                          </text>
+                        </Show>
+                        {sessionLink()}
+                      </box>
+                    </Show>
                   </box>
                 </Show>
               )
@@ -602,6 +743,14 @@ export default Plugin.define({
               group: "Linear",
               palette: true,
               run: () => void todos.refresh(),
+            },
+            {
+              id: "local.linear-pins.settings",
+              title: "Linear TODOs display settings",
+              description: "Toggle session links, Linear status, and due dates on pinned TODOs",
+              group: "Linear",
+              palette: true,
+              run: () => todos.openSettings(),
             },
             {
               id: "local.linear-pins.key",
