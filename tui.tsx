@@ -19,7 +19,6 @@ import { LinearTodosRpc } from "./rpc.ts"
 
 // Theme error colors can be soft (some are pastel pinks), so overdue pins use a fixed, loud red.
 const URGENT = RGBA.fromHex("#ff3b30")
-const UNREAD_BLUE = RGBA.fromHex("#3b82f6")
 const RETRY_MS = 5_000
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const
 
@@ -433,19 +432,19 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                 switch (session()) {
                   case "working":
                     return (
-                      <span style={{ fg: UNREAD_BLUE }}>
+                      <span style={{ fg: theme.hue.interactive[200] }}>
                         <b>{`${SPINNER[todos.frame()]} `}</b>
                       </span>
                     )
                   case "attention":
                     return (
                       <span style={{ fg: theme.text.feedback.warning.base }}>
-                        <b>{"! "}</b>
+                        <b>{"● "}</b>
                       </span>
                     )
                   case "unread":
                     return (
-                      <span style={{ fg: UNREAD_BLUE }}>
+                      <span style={{ fg: theme.hue.accent[200] }}>
                         <b>{"● "}</b>
                       </span>
                     )
@@ -456,46 +455,7 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                       </span>
                     )
                   case "idle":
-                    return current() ? (
-                      <span style={{ fg: theme.text.action.primary.selected }}>
-                        <b>{"▸ "}</b>
-                      </span>
-                    ) : (
-                      <span style={{ fg: theme.text.faint }}>{"◦ "}</span>
-                    )
-                  default:
-                    return null
-                }
-              }
-              const sessionDetail = () => {
-                switch (session()) {
-                  case "attention":
-                    return (
-                      <>
-                        <span style={{ fg: theme.text.feedback.warning.base }}>
-                          <b>Needs input</b>
-                        </span>
-                        {" · "}
-                      </>
-                    )
-                  case "unread":
-                    return (
-                      <>
-                        <span style={{ fg: UNREAD_BLUE }}>
-                          <b>● Unread</b>
-                        </span>
-                        {" · "}
-                      </>
-                    )
-                  case "error":
-                    return (
-                      <>
-                        <span style={{ fg: theme.text.feedback.error.base }}>
-                          <b>Error</b>
-                        </span>
-                        {" · "}
-                      </>
-                    )
+                    return current() ? null : <span style={{ fg: theme.text.faint }}>{"◦ "}</span>
                   default:
                     return null
                 }
@@ -537,19 +497,12 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
               }
               const detail = () => (
                 <>
-                  <Show when={current()}>
-                    <span style={{ fg: theme.text.action.primary.selected }}>
-                      <b>This session</b>
-                    </span>
-                    {" · "}
-                  </Show>
-                  {sessionDetail()}
                   {dueDetail()}
                   {state()}
                 </>
               )
               const id = () => (
-                <span style={{ fg: current() ? theme.text.action.primary.selected : theme.text.muted }}>
+                <span style={{ fg: current() ? theme.hue.accent[200] : theme.text.muted }}>
                   <b>{pin.identifier}</b>
                 </span>
               )
@@ -560,7 +513,7 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                     <box
                       marginTop={1}
                       border={current() ? ["left"] : undefined}
-                      borderColor={current() ? theme.text.action.primary.selected : undefined}
+                      borderColor={current() ? theme.hue.accent[200] : undefined}
                       paddingLeft={current() ? 1 : 0}
                       backgroundColor={current() ? theme.background.raised.base : RGBA.fromInts(0, 0, 0, 0)}
                       onMouseUp={() => void todos.actions(pin)}
