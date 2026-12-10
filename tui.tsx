@@ -27,13 +27,11 @@ type State = { items: Pin[]; configured: boolean; today?: string; problem?: { te
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
 type DisplayPrefs = {
-  showSession: boolean
   showStatus: boolean
   showDueDate: boolean
 }
 
 const DEFAULT_DISPLAY: DisplayPrefs = {
-  showSession: true,
   showStatus: true,
   showDueDate: true,
 }
@@ -60,7 +58,6 @@ function createTodos(ctx: Context) {
   const [viewedAt, setViewedAt] = createSignal<Record<string, number>>({})
   const [display, updateDisplay] = ctx.storage.store<DisplayPrefs>("display", {
     initial: {
-      showSession: readBoolOption(ctx.options.showSession, DEFAULT_DISPLAY.showSession),
       showStatus: readBoolOption(ctx.options.showStatus, DEFAULT_DISPLAY.showStatus),
       showDueDate: readBoolOption(ctx.options.showDueDate, DEFAULT_DISPLAY.showDueDate),
     },
@@ -364,7 +361,6 @@ function createTodos(ctx: Context) {
     display,
     isCurrentSession,
     sessionState,
-    openSession,
     openSettings,
     load,
     refresh,
@@ -387,7 +383,6 @@ type Action = "session" | (typeof BASE_ACTIONS)[number]["value"]
 type ActionItem = { readonly title: string; readonly value: Action }
 
 const DISPLAY_SETTINGS: ReadonlyArray<{ readonly key: keyof DisplayPrefs; readonly label: string; readonly description: string }> = [
-  { key: "showSession", label: "Session link (ses→)", description: "Show clickable ses→ link on pins with a linked session" },
   { key: "showStatus", label: "Linear status", description: "Show the Linear workflow state on each pin" },
   { key: "showDueDate", label: "Due date", description: "Show overdue, due today, and upcoming dates" },
 ]
@@ -548,8 +543,7 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
               const current = () => !props.wide && todos.isCurrentSession(pin)
               const showDue = () => todos.display.showDueDate && due() !== "none"
               const showStatus = () => todos.display.showStatus
-              const showSessionLink = () => todos.display.showSession && Boolean(pin.sessionID)
-              const showDetailRow = () => showDue() || showStatus() || showSessionLink()
+              const showDetailRow = () => showDue() || showStatus()
               const sessionBadge = () => {
                 switch (session()) {
                   case "working":
@@ -613,21 +607,6 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                   {state()}
                 </>
               )
-              const sessionLink = () => (
-                <Show when={showSessionLink()}>
-                  <text
-                    flexShrink={0}
-                    wrapMode="none"
-                    fg={current() ? theme.text.action.primary.selected : theme.text.muted}
-                    onMouseUp={(event) => {
-                      event.stopPropagation()
-                      if (pin.sessionID) todos.openSession(pin.sessionID)
-                    }}
-                  >
-                    ses→
-                  </text>
-                </Show>
-              )
               const id = () => (
                 <span style={{ fg: current() ? theme.text.action.primary.selected : theme.text.muted }}>
                   <b>{pin.identifier}</b>
@@ -651,12 +630,7 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                         {` ${pin.title}`}
                       </text>
                       <Show when={showDetailRow()}>
-                        <box flexDirection="row" justifyContent="space-between" gap={1}>
-                          <text flexShrink={1} fg={theme.text.muted}>
-                            {detail()}
-                          </text>
-                          {sessionLink()}
-                        </box>
+                        <text fg={theme.text.muted}>{detail()}</text>
                       </Show>
                     </box>
                   }
@@ -668,14 +642,9 @@ function TodoList(props: { ctx: Context; todos: Todos; wide?: boolean }) {
                       {` ${pin.title}`}
                     </text>
                     <Show when={showDetailRow()}>
-                      <box flexDirection="row" gap={1} flexShrink={0}>
-                        <Show when={showDue() || showStatus()}>
-                          <text flexShrink={0} wrapMode="none" fg={theme.text.muted}>
-                            {detail()}
-                          </text>
-                        </Show>
-                        {sessionLink()}
-                      </box>
+                      <text flexShrink={0} wrapMode="none" fg={theme.text.muted}>
+                        {detail()}
+                      </text>
                     </Show>
                   </box>
                 </Show>
@@ -747,7 +716,7 @@ export default Plugin.define({
             {
               id: "local.linear-pins.settings",
               title: "Linear TODOs display settings",
-              description: "Toggle session links, Linear status, and due dates on pinned TODOs",
+              description: "Toggle Linear status and due dates on pinned TODOs",
               group: "Linear",
               palette: true,
               run: () => todos.openSettings(),
